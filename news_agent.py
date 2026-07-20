@@ -47,6 +47,7 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 import requests
 from bs4 import BeautifulSoup
@@ -182,20 +183,39 @@ def add_recent_title(title, memory):
 # -------------------------------------------------------------------------
 
 
-def parse_published_date(date_string):
+def parse_published_date(date_or_struct):
     """
-    Parse a date string from an RSS feed entry into a timezone-aware datetime.
+    Parse a date into a timezone-aware datetime.
 
-    Handles formats produced by feedparser (RFC 2822 / ISO 8601 / etc.).
+    Accepts:
+      - A datetime object (returned as-is, made timezone-aware if needed)
+      - A time.struct_time (from feedparser's published_parsed)
+      - A date string in ISO 8601 or RFC 2822 format
+
     Returns a timezone-aware datetime, or None if parsing fails.
     """
-    if not date_string or not isinstance(date_string, str):
+    if date_or_struct is None:
         return None
 
-    # feedparser often stores a struct_time in entry.published_parsed;
-    # when passed as a string it is usually RFC 2822 or ISO 8601.
-    # Try fromisoformat first (covers ISO 8601), then fall back to
-    # feedparser's own time-parsing utilities.
+    # Already a datetime
+    if isinstance(date_or_struct, datetime):
+        if date_or_struct.tzinfo is None:
+            return date_or_struct.replace(tzinfo=timezone.utc)
+        return date_or_struct
+
+    # time.struct_time from feedparser's published_parsed
+    if hasattr(date_or_struct, "tm_year"):
+        try:
+            return datetime(*date_or_struct[:6], tzinfo=timezone.utc)
+        except Exception:
+            return None
+
+    if not isinstance(date_or_struct, str) or not date_or_struct.strip():
+        return None
+
+    date_string = date_or_struct.strip()
+
+    # Try ISO 8601 first
     try:
         dt = datetime.fromisoformat(date_string)
         if dt.tzinfo is None:
@@ -204,14 +224,10 @@ def parse_published_date(date_string):
     except (ValueError, TypeError):
         pass
 
-    # Try feedparser's _parse_date which handles RFC 2822 and more
+    # Try RFC 2822 (the format Google News RSS uses, e.g. "Mon, 06 Jul 2026 07:00:00 GMT")
     try:
-        import feedparser
-        time_tuple = feedparser._parse_date(date_string)
-        if time_tuple:
-            dt = datetime(*time_tuple[:6], tzinfo=timezone.utc)
-            return dt
-    except Exception:
+        return parsedate_to_datetime(date_string)
+    except (ValueError, TypeError):
         pass
 
     return None
@@ -571,7 +587,11 @@ def _normalize_article(entry, source_name):
     if source_url and "news.google.com" in url:
         url = source_url
 
-    published = entry.get("published", entry.get("updated", ""))
+    # Prefer the already-parsed struct_time from feedparser over the raw string,
+    # since it's guaranteed to be parseable. Fall back to the raw string.
+    published = entry.get("published_parsed") or entry.get("updated_parsed")
+    if published is None:
+        published = entry.get("published", entry.get("updated", ""))
 
     return {
         "source": source_name,
@@ -598,6 +618,7 @@ def fetch_rss_articles(feed_list, source_type_label):
     all_articles = []
     raw_count = 0
     skipped_no_date = 0
+    debug_printed = 0
 
     for feed_config in feed_list:
         source_name = feed_config["name"]
@@ -616,6 +637,16 @@ def fetch_rss_articles(feed_list, source_type_label):
             for entry in parsed_feed.entries:
                 raw_count += 1
                 article = _normalize_article(entry, source_name)
+
+                # Debug: print published date for first few Google News entries
+                if source_type_label == "Google News" and debug_printed < 3:
+                    parsed_dt = parse_published_date(article["published"])
+                    within = is_within_last_24_hours(article["published"]) if parsed_dt else False
+                    print(
+                        f"  [DEBUG] published={repr(article['published'])} "
+                        f"-> parsed={parsed_dt} within_24h={within}"
+                    )
+                    debug_printed += 1
 
                 # Skip articles without a valid published date
                 if not article["published"] or not is_within_last_24_hours(article["published"]):
